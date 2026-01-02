@@ -29,6 +29,12 @@ export class ToolHandlers {
      * - If local snapshot is missing directories (exist in cloud), ignore them
      */
     private async syncIndexedCodebasesFromCloud(): Promise<void> {
+        // Skip cloud sync when using local Milvus (no MILVUS_TOKEN)
+        if (!process.env.MILVUS_TOKEN) {
+            console.log(`[SYNC-CLOUD] ⏭️  Skipping cloud sync (local Milvus mode - no MILVUS_TOKEN)`);
+            return;
+        }
+
         try {
             console.log(`[SYNC-CLOUD] 🔄 Syncing indexed codebases from Zilliz Cloud...`);
 
