@@ -667,13 +667,14 @@ export class Context {
 
             for (const entry of entries) {
                 const fullPath = path.join(currentPath, entry.name);
+                const isDir = entry.isDirectory();
 
-                // Check if path matches ignore patterns
-                if (this.matchesIgnorePattern(fullPath, codebasePath)) {
+                // Check if path matches ignore patterns (pass isDirectory for proper pattern matching)
+                if (this.matchesIgnorePattern(fullPath, codebasePath, isDir)) {
                     continue;
                 }
 
-                if (entry.isDirectory()) {
+                if (isDir) {
                     await traverseDirectory(fullPath);
                 } else if (entry.isFile()) {
                     const ext = path.extname(entry.name);
@@ -1046,22 +1047,94 @@ export class Context {
     }
 
     /**
-     * Check if a path matches any ignore pattern
+     * Check if path should be ignored using gitignore-style semantics with negation support
+     * Uses the same logic as FileSynchronizer for consistent behavior
      * @param filePath Path to check
      * @param basePath Base path for relative pattern matching
+     * @param isDirectory Whether the path is a directory
      * @returns True if path should be ignored
      */
-    private matchesIgnorePattern(filePath: string, basePath: string): boolean {
+    private matchesIgnorePattern(filePath: string, basePath: string, isDirectory: boolean = false): boolean {
         if (this.ignorePatterns.length === 0) {
             return false;
         }
 
         const relativePath = path.relative(basePath, filePath);
-        const normalizedPath = relativePath.replace(/\\/g, '/'); // Normalize path separators
+
+        // Skip hidden files/directories (starting with .)
+        const pathParts = relativePath.split(path.sep);
+        if (pathParts.some(part => part.startsWith('.'))) {
+            return true;
+        }
+
+        // Normalize path separators and remove leading/trailing slashes
+        const normalizedPath = relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+
+        if (!normalizedPath) {
+            return false; // Don't ignore root
+        }
+
+        // Process patterns in order with negation support (gitignore semantics)
+        // Last matching pattern wins
+        let ignored = false;
 
         for (const pattern of this.ignorePatterns) {
-            if (this.isPatternMatch(normalizedPath, pattern)) {
-                return true;
+            // Skip empty patterns
+            if (!pattern || pattern.trim() === '') continue;
+
+            // Check if this is a negation pattern (starts with !)
+            const isNegation = pattern.startsWith('!');
+            const actualPattern = isNegation ? pattern.slice(1) : pattern;
+
+            // Skip if pattern becomes empty after removing !
+            if (!actualPattern || actualPattern.trim() === '') continue;
+
+            // Check if pattern matches using the unified matching logic
+            const matches = this.patternMatchesPath(normalizedPath, actualPattern, isDirectory);
+
+            if (matches) {
+                // If negation pattern matches, un-ignore; otherwise ignore
+                ignored = !isNegation;
+            }
+        }
+
+        return ignored;
+    }
+
+    /**
+     * Unified pattern matching that checks both direct and parent directory matches
+     */
+    private patternMatchesPath(normalizedPath: string, pattern: string, isDirectory: boolean): boolean {
+        // Check direct pattern match
+        if (this.matchPattern(normalizedPath, pattern, isDirectory)) {
+            return true;
+        }
+
+        // Check if any parent directory matches
+        const normalizedPathParts = normalizedPath.split('/');
+        for (let i = 0; i < normalizedPathParts.length; i++) {
+            const partialPath = normalizedPathParts.slice(0, i + 1).join('/');
+
+            // Check directory patterns
+            if (pattern.endsWith('/')) {
+                const dirPattern = pattern.slice(0, -1).replace(/^\/+|\/+$/g, '');
+                if (this.simpleGlobMatch(partialPath, dirPattern) ||
+                    this.simpleGlobMatch(normalizedPathParts[i], dirPattern)) {
+                    return true;
+                }
+            }
+            // Check exact path patterns
+            else if (pattern.includes('/')) {
+                const cleanPattern = pattern.replace(/^\/+|\/+$/g, '');
+                if (this.simpleGlobMatch(partialPath, cleanPattern)) {
+                    return true;
+                }
+            }
+            // Check filename patterns against any path component
+            else {
+                if (this.simpleGlobMatch(normalizedPathParts[i], pattern)) {
+                    return true;
+                }
             }
         }
 
@@ -1069,28 +1142,35 @@ export class Context {
     }
 
     /**
-     * Simple glob pattern matching
-     * @param filePath File path to test
-     * @param pattern Glob pattern
-     * @returns True if pattern matches
+     * Match a single pattern against a file path
      */
-    private isPatternMatch(filePath: string, pattern: string): boolean {
-        // Handle directory patterns (ending with /)
-        if (pattern.endsWith('/')) {
-            const dirPattern = pattern.slice(0, -1);
-            const pathParts = filePath.split('/');
-            return pathParts.some(part => this.simpleGlobMatch(part, dirPattern));
+    private matchPattern(filePath: string, pattern: string, isDirectory: boolean = false): boolean {
+        // Clean both path and pattern
+        const cleanPath = filePath.replace(/^\/+|\/+$/g, '');
+        const cleanPattern = pattern.replace(/^\/+|\/+$/g, '');
+
+        if (!cleanPath || !cleanPattern) {
+            return false;
         }
 
-        // Handle file patterns
-        if (pattern.includes('/')) {
-            // Pattern with path separator - match exact path
-            return this.simpleGlobMatch(filePath, pattern);
-        } else {
-            // Pattern without path separator - match filename in any directory
-            const fileName = path.basename(filePath);
-            return this.simpleGlobMatch(fileName, pattern);
+        // Handle directory patterns (ending with /)
+        if (pattern.endsWith('/')) {
+            if (!isDirectory) return false; // Directory pattern only matches directories
+            const dirPattern = cleanPattern.slice(0, -1);
+
+            // Direct match or any path component matches
+            return this.simpleGlobMatch(cleanPath, dirPattern) ||
+                cleanPath.split('/').some(part => this.simpleGlobMatch(part, dirPattern));
         }
+
+        // Handle path patterns (containing /)
+        if (cleanPattern.includes('/')) {
+            return this.simpleGlobMatch(cleanPath, cleanPattern);
+        }
+
+        // Handle filename patterns (no /) - match against basename
+        const fileName = path.basename(cleanPath);
+        return this.simpleGlobMatch(fileName, cleanPattern);
     }
 
     /**
@@ -1100,6 +1180,8 @@ export class Context {
      * @returns True if pattern matches
      */
     private simpleGlobMatch(text: string, pattern: string): boolean {
+        if (!text || !pattern) return false;
+
         // Convert glob pattern to regex
         const regexPattern = pattern
             .replace(/[.+^${}()|[\]\\]/g, '\\$&') // Escape regex special chars except *
