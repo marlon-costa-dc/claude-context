@@ -113,37 +113,66 @@ export class FileSynchronizer {
             return false; // Don't ignore root
         }
 
-        // Check direct pattern matches first
+        // Process patterns in order with negation support (gitignore semantics)
+        // Last matching pattern wins
+        let ignored = false;
+
         for (const pattern of this.ignorePatterns) {
-            if (this.matchPattern(normalizedPath, pattern, isDirectory)) {
-                return true;
+            // Skip empty patterns
+            if (!pattern || pattern.trim() === '') continue;
+
+            // Check if this is a negation pattern (starts with !)
+            const isNegation = pattern.startsWith('!');
+            const actualPattern = isNegation ? pattern.slice(1) : pattern;
+
+            // Skip if pattern becomes empty after removing !
+            if (!actualPattern || actualPattern.trim() === '') continue;
+
+            // Check if pattern matches using the unified matching logic
+            const matches = this.patternMatchesPath(normalizedPath, actualPattern, isDirectory);
+
+            if (matches) {
+                // If negation pattern matches, un-ignore; otherwise ignore
+                ignored = !isNegation;
             }
         }
 
-        // Check if any parent directory is ignored
+        return ignored;
+    }
+
+    /**
+     * Unified pattern matching that checks both direct and parent directory matches
+     */
+    private patternMatchesPath(normalizedPath: string, pattern: string, isDirectory: boolean): boolean {
+        // Check direct pattern match
+        if (this.matchPattern(normalizedPath, pattern, isDirectory)) {
+            return true;
+        }
+
+        // Check if any parent directory matches
         const normalizedPathParts = normalizedPath.split('/');
         for (let i = 0; i < normalizedPathParts.length; i++) {
             const partialPath = normalizedPathParts.slice(0, i + 1).join('/');
-            for (const pattern of this.ignorePatterns) {
-                // Check directory patterns
-                if (pattern.endsWith('/')) {
-                    const dirPattern = pattern.slice(0, -1);
-                    if (this.simpleGlobMatch(partialPath, dirPattern) ||
-                        this.simpleGlobMatch(normalizedPathParts[i], dirPattern)) {
-                        return true;
-                    }
+
+            // Check directory patterns
+            if (pattern.endsWith('/')) {
+                const dirPattern = pattern.slice(0, -1).replace(/^\/+|\/+$/g, '');
+                if (this.simpleGlobMatch(partialPath, dirPattern) ||
+                    this.simpleGlobMatch(normalizedPathParts[i], dirPattern)) {
+                    return true;
                 }
-                // Check exact path patterns
-                else if (pattern.includes('/')) {
-                    if (this.simpleGlobMatch(partialPath, pattern)) {
-                        return true;
-                    }
+            }
+            // Check exact path patterns
+            else if (pattern.includes('/')) {
+                const cleanPattern = pattern.replace(/^\/+|\/+$/g, '');
+                if (this.simpleGlobMatch(partialPath, cleanPattern)) {
+                    return true;
                 }
-                // Check filename patterns against any path component
-                else {
-                    if (this.simpleGlobMatch(normalizedPathParts[i], pattern)) {
-                        return true;
-                    }
+            }
+            // Check filename patterns against any path component
+            else {
+                if (this.simpleGlobMatch(normalizedPathParts[i], pattern)) {
+                    return true;
                 }
             }
         }
