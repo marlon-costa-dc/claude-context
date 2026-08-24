@@ -4,6 +4,7 @@ import * as crypto from "crypto";
 import { Context, COLLECTION_LIMIT_MESSAGE } from "@zilliz/claude-context-core";
 import { SnapshotManager } from "./snapshot.js";
 import { ensureAbsolutePath, truncateContent, trackCodebasePath } from "./utils.js";
+import { metricsCollector, SystemMetrics } from "./metrics.js";
 
 export class ToolHandlers {
     private context: Context;
@@ -802,5 +803,100 @@ export class ToolHandlers {
                 isError: true
             };
         }
+    }
+
+    /**
+     * Handle metrics endpoint - returns comprehensive system metrics
+     */
+    async handleGetMetrics() {
+        try {
+            const metrics = await metricsCollector.collectMetrics();
+            console.log('[METRICS] Collected system metrics');
+
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(metrics, null, 2)
+                }]
+            };
+        } catch (error: any) {
+            console.error('[METRICS] Error collecting metrics:', error);
+            return {
+                content: [{
+                    type: "text",
+                    text: `Error collecting metrics: ${error.message || error}`
+                }],
+                isError: true
+            };
+        }
+    }
+
+    /**
+     * Handle status endpoint - returns system and service health
+     */
+    async handleGetStatus() {
+        try {
+            const metrics = await metricsCollector.collectMetrics();
+            const status = {
+                timestamp: Date.now(),
+                service: 'claude-context-mcp',
+                version: '1.0.0',
+                uptime: process.uptime(),
+                health: {
+                    cpu: metrics.cpu.usage < 80 ? 'healthy' : metrics.cpu.usage < 95 ? 'warning' : 'critical',
+                    memory: metrics.memory.usagePercent < 80 ? 'healthy' : metrics.memory.usagePercent < 95 ? 'warning' : 'critical',
+                    disk: metrics.disk.usagePercent > 0 && metrics.disk.usagePercent < 85 ? 'healthy' : metrics.disk.usagePercent > 95 ? 'critical' : 'warning'
+                },
+                metrics: {
+                    cpu: metrics.cpu.usage.toFixed(2),
+                    memory: metrics.memory.usagePercent.toFixed(2),
+                    disk: metrics.disk.usagePercent.toFixed(2),
+                    queries: metrics.queryPerformance.totalQueries,
+                    cacheHitRate: metrics.cache.hitRate.toFixed(2)
+                }
+            };
+
+            console.log('[STATUS] System status collected');
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify(status, null, 2)
+                }]
+            };
+        } catch (error: any) {
+            console.error('[STATUS] Error getting status:', error);
+            return {
+                content: [{
+                    type: "text",
+                    text: `Error getting status: ${error.message || error}`
+                }],
+                isError: true
+            };
+        }
+    }
+
+    /**
+     * Record query metric for performance tracking
+     */
+    recordQueryMetric(latency: number, success: boolean = true): void {
+        metricsCollector.recordQueryMetric(latency, success);
+    }
+
+    /**
+     * Update cache metrics
+     */
+    recordCacheOperation(isHit: boolean): void {
+        if (isHit) {
+            metricsCollector.recordCacheHit();
+        } else {
+            metricsCollector.recordCacheMiss();
+        }
+    }
+
+    /**
+     * Update cache size
+     */
+    updateCacheSize(bytes: number): void {
+        metricsCollector.setCacheSize(bytes);
     }
 } 
