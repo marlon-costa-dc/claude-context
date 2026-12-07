@@ -1,15 +1,44 @@
 import * as fs from "fs";
 import { Context, FileSynchronizer } from "@zilliz/claude-context-core";
 import { SnapshotManager } from "./snapshot.js";
+import { CodebaseLockManager } from "./lockfile.js";
+
+// Configuration from environment variables
+const SYNC_INTERVAL_MS = parseInt(
+  process.env.SYNC_INTERVAL_MS || '900000', // 15 min default (was 5 min)
+  10
+);
+const ENABLE_LOCKFILE = process.env.ENABLE_SYNC_LOCKFILE !== 'false'; // true by default
+const DEBOUNCE_INTERVAL_MS = 60 * 1000; // 60s minimum between syncs for same codebase
 
 export class SyncManager {
     private context: Context;
     private snapshotManager: SnapshotManager;
     private isSyncing: boolean = false;
+    private lastSyncTime: Map<string, number> = new Map(); // Track last sync time per codebase
 
     constructor(context: Context, snapshotManager: SnapshotManager) {
         this.context = context;
         this.snapshotManager = snapshotManager;
+    }
+
+    /**
+     * Check if codebase should be debounced (synced too recently)
+     * Prevents rapid repeated syncs of the same codebase
+     */
+    private shouldDebounce(codebasePath: string): boolean {
+        const lastSync = this.lastSyncTime.get(codebasePath);
+
+        if (!lastSync) return false;
+
+        const timeSince = Date.now() - lastSync;
+
+        if (timeSince < DEBOUNCE_INTERVAL_MS) {
+            console.log(`[SYNC] Debouncing ${codebasePath} - synced ${Math.floor(timeSince / 1000)}s ago`);
+            return true;
+        }
+
+        return false;
     }
 
     public async handleSyncIndex(): Promise<void> {
@@ -19,14 +48,14 @@ export class SyncManager {
         const indexedCodebases = this.snapshotManager.getIndexedCodebases();
 
         if (indexedCodebases.length === 0) {
-            console.log('[SYNC-DEBUG] No codebases indexed. Skipping sync.');
+            console.log('[SYNC] No codebases indexed. Skipping sync.');
             return;
         }
 
         console.log(`[SYNC-DEBUG] Found ${indexedCodebases.length} indexed codebases:`, indexedCodebases);
 
         if (this.isSyncing) {
-            console.log('[SYNC-DEBUG] Index sync already in progress. Skipping.');
+            console.log('[SYNC] Instance already syncing. Skipping.');
             return;
         }
 
@@ -34,7 +63,7 @@ export class SyncManager {
         console.log(`[SYNC-DEBUG] Starting index sync for all ${indexedCodebases.length} codebases...`);
 
         try {
-            let totalStats = { added: 0, removed: 0, modified: 0 };
+            let totalStats = { added: 0, removed: 0, modified: 0, skipped: 0 };
 
             for (let i = 0; i < indexedCodebases.length; i++) {
                 const codebasePath = indexedCodebases[i];
@@ -45,61 +74,85 @@ export class SyncManager {
                 // Check if codebase path still exists
                 try {
                     const pathExists = fs.existsSync(codebasePath);
-                    console.log(`[SYNC-DEBUG] Codebase path exists: ${pathExists}`);
 
                     if (!pathExists) {
-                        console.warn(`[SYNC-DEBUG] Codebase path '${codebasePath}' no longer exists. Skipping sync.`);
+                        console.warn(`[SYNC] Codebase path '${codebasePath}' no longer exists. Skipping sync.`);
+                        totalStats.skipped++;
                         continue;
                     }
                 } catch (pathError: any) {
-                    console.error(`[SYNC-DEBUG] Error checking codebase path '${codebasePath}':`, pathError);
+                    console.error(`[SYNC] Error checking codebase path '${codebasePath}':`, pathError);
+                    totalStats.skipped++;
                     continue;
                 }
 
+                // Check if recently synced (debounce)
+                if (this.shouldDebounce(codebasePath)) {
+                    totalStats.skipped++;
+                    continue;
+                }
+
+                // Attempt to acquire lockfile (if enabled)
+                let releaseLock: (() => Promise<void>) | null = null;
+
+                if (ENABLE_LOCKFILE) {
+                    releaseLock = await CodebaseLockManager.acquireLock(codebasePath);
+
+                    if (!releaseLock) {
+                        // Another process is syncing this codebase
+                        console.log(`[SYNC] Skipping ${codebasePath} - sync in progress by another instance`);
+                        totalStats.skipped++;
+                        continue;
+                    }
+                }
+
                 try {
+                    // Perform sync (this instance is leader)
                     console.log(`[SYNC-DEBUG] Calling context.reindexByChange() for '${codebasePath}'`);
                     const stats = await this.context.reindexByChange(codebasePath);
                     const codebaseElapsed = Date.now() - codebaseStartTime;
 
                     console.log(`[SYNC-DEBUG] Reindex stats for '${codebasePath}':`, stats);
-                    console.log(`[SYNC-DEBUG] Codebase sync completed in ${codebaseElapsed}ms`);
 
-                    // Accumulate total stats
                     totalStats.added += stats.added;
                     totalStats.removed += stats.removed;
                     totalStats.modified += stats.modified;
 
+                    // Record sync time for debouncing
+                    this.lastSyncTime.set(codebasePath, Date.now());
+
                     if (stats.added > 0 || stats.removed > 0 || stats.modified > 0) {
-                        console.log(`[SYNC] Sync complete for '${codebasePath}'. Added: ${stats.added}, Removed: ${stats.removed}, Modified: ${stats.modified} (${codebaseElapsed}ms)`);
+                        console.log(`[SYNC] ✓ ${codebasePath}: +${stats.added} -${stats.removed} ~${stats.modified} (${codebaseElapsed}ms)`);
                     } else {
-                        console.log(`[SYNC] No changes detected for '${codebasePath}' (${codebaseElapsed}ms)`);
+                        console.log(`[SYNC] ✓ ${codebasePath}: No changes (${codebaseElapsed}ms)`);
                     }
+
                 } catch (error: any) {
                     const codebaseElapsed = Date.now() - codebaseStartTime;
-                    console.error(`[SYNC-DEBUG] Error syncing codebase '${codebasePath}' after ${codebaseElapsed}ms:`, error);
-                    console.error(`[SYNC-DEBUG] Error stack:`, error.stack);
+                    console.error(`[SYNC] Error syncing ${codebasePath} after ${codebaseElapsed}ms:`, error.message);
 
-                    if (error.message.includes('Failed to query Milvus')) {
+                    if (error.message && error.message.includes('Failed to query Milvus')) {
                         // Collection maybe deleted manually, delete the snapshot file
                         await FileSynchronizer.deleteSnapshot(codebasePath);
                     }
 
-                    // Log additional error details
-                    if (error.code) {
-                        console.error(`[SYNC-DEBUG] Error code: ${error.code}`);
-                    }
-                    if (error.errno) {
-                        console.error(`[SYNC-DEBUG] Error errno: ${error.errno}`);
-                    }
-
                     // Continue with next codebase even if one fails
+
+                } finally {
+                    // Release lock
+                    if (releaseLock) {
+                        try {
+                            await releaseLock();
+                        } catch (error) {
+                            console.warn(`[LOCK] Error releasing lock: ${error}`);
+                        }
+                    }
                 }
             }
 
             const totalElapsed = Date.now() - syncStartTime;
-            console.log(`[SYNC-DEBUG] Total sync stats across all codebases: Added: ${totalStats.added}, Removed: ${totalStats.removed}, Modified: ${totalStats.modified}`);
-            console.log(`[SYNC-DEBUG] Index sync completed for all codebases in ${totalElapsed}ms`);
-            console.log(`[SYNC] Index sync completed for all codebases. Total changes - Added: ${totalStats.added}, Removed: ${totalStats.removed}, Modified: ${totalStats.modified}`);
+            console.log(`[SYNC] Completed: +${totalStats.added} -${totalStats.removed} ~${totalStats.modified} (skipped: ${totalStats.skipped}) in ${totalElapsed}ms`);
+
         } catch (error: any) {
             const totalElapsed = Date.now() - syncStartTime;
             console.error(`[SYNC-DEBUG] Error during index sync after ${totalElapsed}ms:`, error);
@@ -113,6 +166,8 @@ export class SyncManager {
 
     public startBackgroundSync(): void {
         console.log('[SYNC-DEBUG] startBackgroundSync() called');
+        console.log(`[SYNC-DEBUG] Sync interval: ${SYNC_INTERVAL_MS / 1000}s (${SYNC_INTERVAL_MS / 60000}min)`);
+        console.log(`[SYNC-DEBUG] Lockfile coordination: ${ENABLE_LOCKFILE ? 'ENABLED' : 'DISABLED'}`);
 
         // Execute initial sync immediately after a short delay to let server initialize
         console.log('[SYNC-DEBUG] Scheduling initial sync in 5 seconds...');
@@ -132,11 +187,11 @@ export class SyncManager {
         }, 5000); // Initial sync after 5 seconds
 
         // Periodically check for file changes and update the index
-        console.log('[SYNC-DEBUG] Setting up periodic sync every 5 minutes (300000ms)');
+        console.log(`[SYNC-DEBUG] Setting up periodic sync every ${SYNC_INTERVAL_MS / 1000}s`);
         const syncInterval = setInterval(() => {
             console.log('[SYNC-DEBUG] Executing scheduled periodic sync');
             this.handleSyncIndex();
-        }, 5 * 60 * 1000); // every 5 minutes
+        }, SYNC_INTERVAL_MS); // configurable interval, default 15 minutes
 
         console.log('[SYNC-DEBUG] Background sync setup complete. Interval ID:', syncInterval);
     }

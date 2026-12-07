@@ -30,6 +30,7 @@ import { createEmbeddingInstance, logEmbeddingProviderInfo } from "./embedding.j
 import { SnapshotManager } from "./snapshot.js";
 import { SyncManager } from "./sync.js";
 import { ToolHandlers } from "./handlers.js";
+import { HttpApiServer } from "./http-server.js";
 
 class ContextMcpServer {
     private server: Server;
@@ -37,6 +38,7 @@ class ContextMcpServer {
     private snapshotManager: SnapshotManager;
     private syncManager: SyncManager;
     private toolHandlers: ToolHandlers;
+    private httpServer: HttpApiServer;
 
     constructor(config: ContextMcpConfig) {
         // Initialize MCP server
@@ -75,6 +77,11 @@ class ContextMcpServer {
         this.snapshotManager = new SnapshotManager();
         this.syncManager = new SyncManager(this.context, this.snapshotManager);
         this.toolHandlers = new ToolHandlers(this.context, this.snapshotManager);
+
+        // Initialize HTTP API server for metrics
+        const httpPort = parseInt(process.env.CONTEXT_METRICS_PORT || '3001', 10);
+        this.httpServer = new HttpApiServer(httpPort);
+        this.httpServer.setToolHandlers(this.toolHandlers);
 
         // Load existing codebase snapshot on startup
         this.snapshotManager.loadCodebaseSnapshot();
@@ -248,6 +255,13 @@ This tool is versatile and can be used before completing various tasks to retrie
     async start() {
         console.log('[SYNC-DEBUG] MCP server start() method called');
         console.log('Starting Context MCP server...');
+
+        // Start HTTP metrics server
+        try {
+            await this.httpServer.start();
+        } catch (error: any) {
+            console.warn('[HTTP-API] Warning: Failed to start HTTP metrics server:', error.message);
+        }
 
         const transport = new StdioServerTransport();
         console.log('[SYNC-DEBUG] StdioServerTransport created, attempting server connection...');
